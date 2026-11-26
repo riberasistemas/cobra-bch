@@ -8,12 +8,13 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
     "build:client": "node scripts/build-client.mjs",
     "dev": "wrangler dev",
     "deploy": "node scripts/build-client.mjs && wrangler deploy",
     "logs": "wrangler tail",
-    "db:migrate": "wrangler d1 migrations apply cobra-near --remote"
+    "db:migrate": "wrangler d1 migrations apply cobra-near --remote",
+    "test:settle": "cd settle && npx hardhat test"
   },
   "devDependencies": {
     "@bitauth/libauth": "^3.1.0-next.8",

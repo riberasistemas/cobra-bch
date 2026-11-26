@@ -287,6 +287,25 @@ async function payWithBch(d) {
   } finally { $('wallet').disabled = false; }
 }
 
+const w32 = (h) => String(h).replace(/^0x/, '').toLowerCase().padStart(64, '0');
+const n32 = (n) => BigInt(n).toString(16).padStart(64, '0');
+/** EIP-2612 permit for the exact amount, then CobraSettle.payWithPermit (ABI-encoded by hand, no library). */
+async function payThroughSettle(eth, from, st) {
+  const nonceHex = await eth.request({ method: 'eth_call', params: [{ to: st.musd, data: '0x7ecebe00' + w32(from) }, 'latest'] });
+  const deadline = Math.floor(Date.now() / 1000) + 3600;
+  const typed = { types: { EIP712Domain: [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }],
+      Permit: [{ name: 'owner', type: 'address' }, { name: 'spender', type: 'address' }, { name: 'value', type: 'uint256' }, { name: 'nonce', type: 'uint256' }, { name: 'deadline', type: 'uint256' }] },
+    primaryType: 'Permit', domain: { name: 'Mezo USD', version: '1', chainId: st.chainId, verifyingContract: st.musd },
+    message: { owner: from, spender: st.settle, value: String(st.wei), nonce: BigInt(nonceHex).toString(), deadline: String(deadline) } };
+  const sig = (await eth.request({ method: 'eth_signTypedData_v4', params: [from, JSON.stringify(typed)] })).replace(/^0x/, '');
+  let v = parseInt(sig.slice(128, 130), 16); if (v < 27) v += 27;
+  const repay = st.repay ? st.repay.signature.replace(/^0x/, '') : '';
+  const padded = repay + '0'.repeat((64 - (repay.length % 64)) % 64);
+  const data = '0x554c1164' + w32(st.key) + w32(st.payee) + n32(st.wei) + n32(st.destination) + n32(320) + n32(st.repay ? st.repay.deadline : 0)
+    + n32(deadline) + n32(v) + sig.slice(0, 64) + sig.slice(64, 128) + n32(repay.length / 2) + padded;
+  await eth.request({ method: 'eth_sendTransaction', params: [{ from, to: st.settle, data }] });
+}
+
 /** MUSD transfer from the browser wallet: switch to (or add) the Mezo network, then send transfer(to, exact amount). */
 async function payWithWallet(d) {
   $('walletErr').textContent = '';
@@ -299,6 +318,12 @@ async function payWithWallet(d) {
     } catch (e) {
       if (e.code !== 4902) throw e;
       await eth.request({ method: 'wallet_addEthereumChain', params: [{ chainId: d.direct.chainId, chainName: d.direct.chainName, rpcUrls: [d.direct.rpc], blockExplorerUrls: [d.direct.explorer], nativeCurrency: { name: 'Bitcoin', symbol: 'BTC', decimals: 18 } }] });
+    }
+    // CobraSettle: the MUSD lands where the freelancer chose (wallet, MUSD Savings Rate or their BTC loan), in one transaction
+    const st = await fetch('/pay/' + TOKEN + '/settle?d=' + encodeURIComponent(d.key)).then((r) => r.json()).catch(() => ({}));
+    if (st && st.settle) {
+      try { await payThroughSettle(eth, from, st); setStatus('KNOWN_DEPOSIT_TX'); return; }
+      catch (e) { if (e && e.code === 4001) throw e; } // a refusal stops here; a wallet without typed-data signing falls back to a plain transfer
     }
     await eth.request({ method: 'eth_sendTransaction', params: [{ from, to: d.direct.token, data: d.direct.data }] });
     setStatus('KNOWN_DEPOSIT_TX');

@@ -74,9 +74,11 @@ export function createBot({ api, db, cfg, payments, intents, concordium = null, 
     const id = await db.addInvoice(inv);
     await db.saveClient(u.id, d.client_name, d.client_email, now);
     await db.deleteDraft(draftId);
+    const repay = inv.payout_chain === 'mezo' && cfg.mezoSettle && (await mezoDest(u.id)) === 'repay';
     return edit(chatId, messageId, t.sent(inv, u.lang), kb([
       [{ text: t.btnShare, url: shareUrl(inv.pay_url, t.shareText(inv, u.lang)) }],
       [{ text: t.btnPayLink, url: inv.pay_url }, { text: t.btnInPerson, callback_data: `qr:${id}` }],
+      ...(repay ? [[{ text: u.lang === 'es' ? '✍️ Firmar: este pago amortiza mi préstamo' : '✍️ Sign: this payment pays down my loan', url: `${cfg.publicUrl}/mezo/sign/${payToken}?lang=${u.lang === 'es' ? 'es' : 'en'}` }]] : []),
     ]));
   }
 
@@ -143,9 +145,25 @@ export function createBot({ api, db, cfg, payments, intents, concordium = null, 
       [{ text: t.btnLang, callback_data: `lang:${u.lang === 'es' ? 'en' : 'es'}` }],
       CURRENCIES.map((c) => ({ text: c === u.currency ? `• ${c}` : c, callback_data: `cur:${c}` })),
       [{ text: t.btnPayout, callback_data: 'po' }],
+      ...(u.payout_chain === 'mezo' && cfg.mezoSettle ? [[{ text: `🟠 MUSD → ${destLabel(await mezoDest(u.id), u.lang)}`, callback_data: 'mdm' }]] : []),
       [{ text: t.btnBusiness, callback_data: 'biz' }],
     ];
     return edit(chatId, messageId, t.settings(u), kb(rows));
+  }
+
+  // --- MUSD on Mezo: where each payment lands (CobraSettle) ---
+  const mezoDest = async (userId) => (await db.kvGet(`mezodest:${userId}`)) || 'wallet';
+  const destLabel = (d, lang) => ({
+    wallet: lang === 'es' ? 'tu cartera' : 'your wallet',
+    savings: lang === 'es' ? 'MUSD Savings Rate (rinde)' : 'MUSD Savings Rate (earns yield)',
+    repay: lang === 'es' ? 'amortizar tu préstamo en BTC' : 'pay down your BTC loan',
+  })[d] || d;
+  function askMezoDest(chatId, u) {
+    const es = u.lang === 'es';
+    const text = es
+      ? '🟠 <b>¿Dónde quieres que caiga el MUSD de cada factura?</b>\n\n• <b>Tu cartera</b>: como siempre.\n• <b>MUSD Savings Rate</b>: el pago entra en el ahorro de Mezo y recibes sMUSD, que va rindiendo.\n• <b>Amortizar tu préstamo en BTC</b>: el pago reduce la deuda de tu préstamo de MUSD en Mezo; cobras sin vender tus bitcoin. Firmas cada factura una vez con tu cartera.\n\nNunca custodiamos el dinero: un contrato en Mezo lo reparte en el mismo momento del pago. Si el destino no es posible, el MUSD llega a tu cartera.'
+      : '🟠 <b>Where should the MUSD of each invoice land?</b>\n\n• <b>Your wallet</b>: as usual.\n• <b>MUSD Savings Rate</b>: the payment goes into Mezo savings and you receive sMUSD, which earns yield.\n• <b>Pay down your BTC loan</b>: the payment lowers the debt of your MUSD loan on Mezo, so you get paid without selling your bitcoin. You sign each invoice once with your wallet.\n\nWe never hold the money: a contract on Mezo routes it in the same transaction. If the destination is not possible, the MUSD reaches your wallet.';
+    return reply(chatId, text, kb(['wallet', 'savings', 'repay'].map((d) => [{ text: destLabel(d, u.lang), callback_data: `md:${d}` }])));
   }
 
   /** Where the freelancer gets paid: one button per network; `draftId` resumes that invoice afterwards. */
@@ -163,6 +181,7 @@ export function createBot({ api, db, cfg, payments, intents, concordium = null, 
     await db.setPayout(u.id, chain, address);
     await db.setPending(u.id, null);
     await reply(chatId, t.payoutSaved(chain, address));
+    if (chain === 'mezo' && cfg.mezoSettle) await askMezoDest(chatId, u);
     if (draftId && await db.getDraft(draftId, u.id)) return sendDraft(chatId, null, { ...u, payout_chain: chain, payout_address: address }, draftId, now);
     return null;
   }
@@ -273,6 +292,13 @@ export function createBot({ api, db, cfg, payments, intents, concordium = null, 
         if (!PAYOUTS[arg]) return askPayout(chatId, u);
         await db.setPending(u.id, `addr:${arg}:${Number(arg2) || 0}`);
         return reply(chatId, t.askAddress(arg));
+      }
+      case 'mdm': return askMezoDest(chatId, u);
+      case 'md': {
+        if (!['wallet', 'savings', 'repay'].includes(arg)) return null;
+        await db.kvSet(`mezodest:${u.id}`, arg);
+        const es = u.lang === 'es';
+        return reply(chatId, `✅ ${es ? 'El MUSD de tus facturas irá a' : 'The MUSD of your invoices will go to'}: <b>${destLabel(arg, u.lang)}</b>.${arg === 'repay' ? (es ? '\nCon cada factura te daré un botón para firmar la amortización (una vez por factura).' : '\nWith each invoice I will give you a button to sign the repayment (once per invoice).') : ''}`);
       }
       case 'biz': {
         await db.setPending(u.id, 'business');

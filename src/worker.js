@@ -5,7 +5,8 @@ import { createDb } from './db.js';
 import { createApi } from './telegram.js';
 import { createIntents, IntentsError } from './intents.js';
 import { createPayments, PayError, LN_ASSET } from './payments.js';
-import { createMezo, MUSD_ASSET } from './mezo.js';
+import { createMezo, MUSD_ASSET, DESTINATIONS, invoiceKey } from './mezo.js';
+import { mezoSignPage } from './mezosign.js';
 import { createConcordium, CCD_ASSET, parsePaymentHeader } from './concordium.js';
 import { createLightning } from './lightning.js';
 import { createBch, BCH_ASSET, PUSD_ASSET } from './bch.js';
@@ -88,7 +89,7 @@ export function build(env, deps = {}) {
   const db = createDb(env.DB);
   const api = deps.api || createApi(cfg.token);
   const intents = deps.intents || createIntents(cfg.intents);
-  const mezo = deps.mezo || createMezo(cfg.mezoNetwork);
+  const mezo = deps.mezo || createMezo(cfg.mezoNetwork, undefined, cfg.mezoSettle || null);
   const concordium = deps.concordium || createConcordium(cfg.concordiumNetwork);
   const lightning = deps.lightning || createLightning();
   const bch = deps.bch || createBch();
@@ -147,6 +148,34 @@ async function handleX402(req, env, url, deps) {
   return new Response(JSON.stringify({ paid: true, invoice, tx: r.tx }), { headers: { 'content-type': 'application/json', 'x-payment-response': b64json(receipt) } });
 }
 
+/** /mezo/sign/<token>: the freelancer signs that this invoice's MUSD may pay down their Mezo loan (CobraSettle). */
+async function handleMezoSign(req, env, url, deps) {
+  const [, , , token, action] = url.pathname.split('/');
+  if (!/^[A-Za-z0-9_-]{16,40}$/.test(token || '')) return html('Not found', 404);
+  const { db, mezo } = build(env, deps);
+  const inv = await db.invoiceByToken(token);
+  if (!inv || inv.payout_chain !== 'mezo' || !mezo.net.settle) return html('Not found', 404);
+  if (!action && req.method === 'GET') {
+    const lang = url.searchParams.get('lang') === 'es' ? 'es' : 'en';
+    return html(mezoSignPage({ token, net: mezo.net, lang, invoice: { number: inv.number, client: inv.client_name, amount: `${(inv.amount_cents / 100).toFixed(2)} ${inv.currency}`, payout: inv.payout_address, open: inv.status === 'SENT' } }));
+  }
+  if (action === 'nonce' && req.method === 'GET') {
+    const a = url.searchParams.get('a') || '';
+    if (!/^0x[0-9a-fA-F]{40}$/.test(a)) return Response.json({ error: 'address' }, { status: 400 });
+    return Response.json({ nonce: await mezo.repayNonce(a) });
+  }
+  if (!action && req.method === 'POST') {
+    const b = await req.json().catch(() => ({}));
+    const dep = await db.getDeposit(String(b.deposit || ''));
+    if (inv.status !== 'SENT' || !dep || dep.invoice_id !== inv.id || dep.origin_asset !== MUSD_ASSET) return Response.json({ error: 'invoice' }, { status: 400 });
+    if (String(b.signer || '').toLowerCase() !== String(inv.payout_address).toLowerCase()) return Response.json({ error: 'signer' }, { status: 400 });
+    if (!/^0x[0-9a-fA-F]{130}$/.test(String(b.signature || '')) || !(Number(b.deadline) * 1000 > Date.now())) return Response.json({ error: 'signature' }, { status: 400 });
+    await db.kvSet(`repaysig:${dep.address}`, JSON.stringify({ signature: b.signature, deadline: Number(b.deadline) }));
+    return Response.json({ ok: true });
+  }
+  return html('Not found', 404);
+}
+
 /** /pay/<token>, /pay/<token>/quote, /pay/<token>/status */
 async function handlePay(req, env, url, deps) {
   const [, , token, action] = url.pathname.split('/');
@@ -185,6 +214,20 @@ async function handlePay(req, env, url, deps) {
     }
   }
 
+  // MUSD through CobraSettle: where this invoice's money lands and, for loan repayment, the freelancer's signature
+  if (action === 'settle' && req.method === 'GET') {
+    const dep = await db.getDeposit(url.searchParams.get('d') || '');
+    if (!mezo.net.settle || !dep || dep.invoice_id !== inv.id || dep.origin_asset !== MUSD_ASSET) return Response.json({ settle: null });
+    const q = JSON.parse(dep.quote);
+    let dest = (await db.kvGet(`mezodest:${inv.user_id}`)) || 'wallet';
+    const sig = JSON.parse((await db.kvGet(`repaysig:${dep.address}`)) || 'null');
+    if (dest === 'repay' && (!sig || sig.deadline * 1000 < Date.now())) dest = 'wallet'; // not signed: the contract would fall back anyway
+    return Response.json({
+      settle: mezo.net.settle, musd: mezo.net.musd, chainId: mezo.net.chainId, key: q.key || invoiceKey(inv.id), payee: q.to, wei: q.wei,
+      destination: DESTINATIONS.indexOf(dest), destinationName: dest, repay: dest === 'repay' ? sig : null,
+    });
+  }
+
   if (action === 'cashu' && req.method === 'POST') {
     const body = await req.json().catch(() => ({}));
     return Response.json(await payments.payCashu(inv, String(body.key || ''), String(body.token || '').slice(0, 20_000)));
@@ -215,6 +258,7 @@ export default {
     }
 
     if (url.pathname.startsWith('/pay/')) return handlePay(req, env, url, deps);
+    if (url.pathname.startsWith('/mezo/sign/')) return handleMezoSign(req, env, url, deps);
     if (url.pathname === '/demo') return handleDemo(env, url, { ...deps, ip: req.headers.get('cf-connecting-ip') || '' });
     if (url.pathname.startsWith('/bridge')) return handleBridge(req, env, url, deps);
     if (url.pathname === '/presentation') return html(presentationPage());

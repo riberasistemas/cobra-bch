@@ -2,7 +2,7 @@
 // MUSD on Mezo and CCD on Concordium are paid directly to the freelancer (see DIRECT) and go through the same lifecycle.
 
 import { CHAIN_NAMES } from './intents.js';
-import { MUSD_ASSET, taggedAmount, formatUnits, transferData } from './mezo.js';
+import { MUSD_ASSET, taggedAmount, formatUnits, transferData, invoiceKey } from './mezo.js';
 import { CCD_ASSET, taggedCcd, formatCcd } from './concordium.js';
 import { payWithToken } from './cashu.js';
 import { BCH_ASSET, PUSD_ASSET, PUSD, taggedSats, formatBch, formatPusd, lockingHex, memoHex, bip21, tokenCashAddr, plainCashAddr, txUrl as bchTxUrl } from './bch.js';
@@ -41,13 +41,21 @@ export function createPayments({ db, intents, mezo, concordium, lightning, bch, 
       asset: MUSD_ASSET, symbol: 'MUSD',
       async open(inv) {
         const wei = taggedAmount(await intents.payoutUnits(inv.amount_cents, inv.currency, 'near'), inv.id);
-        return { shown: formatUnits(wei), amount: wei, watch: { to: inv.payout_address, wei, fromBlock: await mezo.blockNumber() } };
+        return { shown: formatUnits(wei), amount: wei, watch: { to: inv.payout_address, wei, key: invoiceKey(inv.id), fromBlock: await mezo.blockNumber() } };
       },
       wallet: (q) => ({
         chainName: mezo.net.name,
         direct: { kind: 'evm', chainId: `0x${mezo.net.chainId.toString(16)}`, chainName: mezo.net.name, rpc: mezo.net.rpc, explorer: mezo.net.explorer, token: mezo.net.musd, wei: q.wei, data: transferData(q.to, q.wei) },
       }),
       async find(dep, q) {
+        // Through CobraSettle (wallet, MUSD Savings Rate or loan repayment), found by invoice id in the Settled event
+        if (mezo.net.settle && q.key) {
+          const sk = `scanSettle:${dep.address}`;
+          const r = await mezo.findSettled(q.key, Number(await db.kvGet(sk)) || q.fromBlock);
+          await db.kvSet(sk, r.scanned + 1);
+          if (r.found && BigInt(r.found.amount) >= BigInt(q.wei)) return { hash: r.found.hash, url: mezo.txUrl(r.found.hash), delivered: r.found.delivered };
+        }
+        // A plain MUSD transfer (QR code or any wallet): the exact invoice-tagged amount to the freelancer
         const key = `scan:${dep.address}`;
         const r = await mezo.findTransfer(q.to, q.wei, Number(await db.kvGet(key)) || q.fromBlock);
         await db.kvSet(key, r.scanned + 1);
@@ -155,7 +163,7 @@ export function createPayments({ db, intents, mezo, concordium, lightning, bch, 
   }
 
   /** Same shape as a 1Click status, so the rest of the lifecycle does not care how the money moved. */
-  const found = (dep, hit) => ({ status: 'SUCCESS', swapDetails: { amountInFormatted: dep.amount_in, destinationChainTxHashes: [{ hash: hit.hash, explorerUrl: hit.url }] } });
+  const found = (dep, hit) => ({ status: 'SUCCESS', swapDetails: { amountInFormatted: dep.amount_in, delivered: hit.delivered, destinationChainTxHashes: [{ hash: hit.hash, explorerUrl: hit.url }] } });
   async function directStatus(dep) {
     const hit = await directOf(dep).find(dep, JSON.parse(dep.quote));
     return hit ? found(dep, hit) : { status: 'PENDING_DEPOSIT', swapDetails: {} };
@@ -244,7 +252,10 @@ export function createPayments({ db, intents, mezo, concordium, lightning, bch, 
     const u = await db.getUser(inv.user_id);
     const t = T(u?.lang);
     const sd = st.swapDetails || {};
-    const chain = sd.via || CHAIN_NAMES[dep.chain] || dep.chain;
+    const es = u?.lang === 'es';
+    // MUSD settled through CobraSettle: say where it landed
+    const landed = { savings: es ? 'Mezo → MUSD Savings Rate (sMUSD)' : 'Mezo → MUSD Savings Rate (sMUSD)', repay: es ? 'Mezo → amortizado de tu préstamo en BTC' : 'Mezo → paid down your BTC loan' }[sd.delivered];
+    const chain = landed || sd.via || CHAIN_NAMES[dep.chain] || dep.chain;
     const sentAmount = sd.amountInFormatted || sd.depositedAmountFormatted || dep.amount_in;
 
     if (status === 'SUCCESS') {
