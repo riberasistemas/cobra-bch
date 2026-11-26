@@ -1,0 +1,17 @@
+{
+  "name": "cobra-settle",
+  "private": true,
+  "description": "CobraSettle: invoice settlement on Mezo (wallet, MUSD Savings Rate or BTC-loan repayment)",
+  "scripts": {
+    "test": "hardhat test",
+    "compile": "hardhat compile"
+  },
+  "devDependencies": {
+    "@mezo-org/musd-contracts": "^1.1.0",
+    "@nomicfoundation/hardhat-chai-matchers": "^2.1.2",
+    "@nomicfoundation/hardhat-ethers": "^3.1.4",
+    "chai": "^4.5.0",
+    "ethers": "^6.17.0",
+    "hardhat": "^2.30.0"
+  }
+}
