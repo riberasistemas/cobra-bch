@@ -166,7 +166,7 @@ export function draftCard(d, lang, chain = 'near') {
   const lines = [t.draftTitle, ''];
   lines.push(`${t.to}: <b>${esc(d.client_name || '?')}</b>${d.client_email ? ` · ${esc(d.client_email)}` : ''}`);
   for (const it of d.items) lines.push(`• ${esc(it.name)}${it.qty > 1 ? ` ×${it.qty}` : ''} · ${fmtMoney(it.cents * it.qty, d.currency, lang)}`);
-  lines.push(`${t.totalL}: <b>${fmtMoney(total(d.items), d.currency, lang)}</b>`);
+  lines.push(`${t.totalL}: <b>${fmtMoney(total(d.items), d.currency, lang)}</b>${d.from_bch ? ` (${d.from_bch} BCH ${lang === 'es' ? 'al precio de ahora' : 'at today\'s price'})` : ''}`);
   lines.push(`${t.due}: ${d.due_date ? fmtDate(d.due_date, lang) : t.onReceipt}`);
   if (d.note) lines.push(`${t.note}: <i>${esc(d.note)}</i>`);
   lines.push(`🟢 ${t.settles(chain)}`);

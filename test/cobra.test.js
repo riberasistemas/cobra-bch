@@ -1035,3 +1035,22 @@ test('bridge page and endpoints are served, with the BLAZE banner', async () => 
   const ok = await worker.fetch(new Request('https://cobra.test/bridge/status?d=DEPO'), env, {}, deps);
   assert.equal((await ok.json()).status, 'SUCCESS');
 });
+
+test('importes en BCH o sats: pasan a dólares al precio del momento y la tarjeta enseña los BCH', async () => {
+  const { normalizeDraft } = await import('../src/ai.js');
+  const { draftCard } = await import('../src/render.js');
+  const ctx = { currency: 'EUR', today: '2026-11-28', bchUsd: 500 };
+  const d = normalizeDraft({ client_name: 'Blaze Judging Co.', items: [{ name: 'Testing', amount: 0.0005, qty: 1 }], currency: 'BCH' }, ctx);
+  assert.equal(d.currency, 'USD');
+  assert.equal(d.items[0].cents, 25);
+  assert.equal(d.from_bch, 0.0005);
+  assert.match(draftCard(d, 'en'), /0\.0005 BCH at today's price/);
+  const s = normalizeDraft({ client_name: 'Marta', items: [{ name: 'Logo', amount: 20000, qty: 2 }], currency: 'sats' }, ctx);
+  assert.equal(s.items[0].cents, 10); // 20.000 sats a 500 $/BCH = 0,10 $
+  assert.equal(s.from_bch, 0.0004);
+  // Sin precio no se inventa nada: el importe queda a cero y el bot vuelve a preguntar, como antes
+  assert.equal(normalizeDraft({ client_name: 'X', items: [{ name: 'a', amount: 0.001 }], currency: 'BCH' }, { ...ctx, bchUsd: null }).items.length, 0);
+  // Euros y dólares, igual que siempre
+  const e = normalizeDraft({ client_name: 'X', items: [{ name: 'a', amount: 350 }], currency: 'EUR' }, ctx);
+  assert.deepEqual([e.currency, e.items[0].cents, e.from_bch], ['EUR', 35000, undefined]);
+});

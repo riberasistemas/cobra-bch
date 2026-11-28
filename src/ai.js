@@ -44,7 +44,7 @@ Return ONLY JSON:
  "client_name": "person or company to bill, as said",
  "client_email": "email if said (spoken emails like 'marta arroba gmail punto com' → marta@gmail.com), else null",
  "items": [{"name": "short description of the work, in the user's language, capitalized", "amount": number (unit price, no symbols), "qty": number}],
- "currency": "EUR if they said euros, USD if they said dollars or USDC, else null",
+ "currency": "EUR if they said euros, USD if they said dollars or USDC, BCH if the amount is in BCH or Bitcoin Cash, SATS if it is in satoshis, else null",
  "due_days": number of days to pay if said ("en 15 días", "net 30"), else null,
  "due_date": "YYYY-MM-DD if they said a date ('before Friday', 'el 30 de noviembre'), else null",
  "note": "message to the client if they dictated one, else null",
@@ -52,7 +52,7 @@ Return ONLY JSON:
  "lang": "es" if this message is in Spanish, "en" if it is in English}
 Rules:
 - Several things for the same client are several items. "two hours at 40" → {"amount": 40, "qty": 2}.
-- Numbers said in words become numbers ("trescientos cincuenta" → 350, "one fifty" → 150).
+- Numbers said in words become numbers ("trescientos cincuenta" → 350, "one fifty" → 150). Crypto amounts keep their decimals ("0.0005 BCH" → {"amount": 0.0005}, currency "BCH").
 - Never invent an email, an amount or a client. Leave null what was not said.
 - Speech-to-text makes mistakes: fix obvious ones from context, without inventing.${clients.length ? `\n- Known clients (reuse the exact spelling if it matches): ${clients.join(', ')}.` : ''}`;
 
@@ -60,7 +60,8 @@ const FIX = ({ today, currency, lang }) => `You are Cobra. The user is correctin
 You get the current draft as JSON and the user's correction. Apply ONLY what they change and keep everything else.
 Return ONLY the full updated draft as JSON with the same keys:
 {"client_name", "client_email", "items": [{"name", "amount", "qty"}], "currency", "due_date": "YYYY-MM-DD or null", "note"}
-Spoken emails ('arroba', 'at', 'punto', 'dot') become real emails. Numbers in words become numbers.`;
+Spoken emails ('arroba', 'at', 'punto', 'dot') become real emails. Numbers in words become numbers.
+If the new amount is in BCH or Bitcoin Cash, currency is "BCH"; in satoshis, "SATS"; keep the decimals.`;
 
 const num = (x) => {
   const n = typeof x === 'number' ? x : Number(String(x ?? '').replace(/[^\d.,-]/g, '').replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.'));
@@ -68,21 +69,30 @@ const num = (x) => {
 };
 
 /** Cleans what Llama returned into a safe draft shape (amounts in cents). */
-export function normalizeDraft(d, { currency, today }) {
+export function normalizeDraft(d, { currency, today, bchUsd = null }) {
+  const cur = String(d?.currency || '').toUpperCase().replace(/^(SAT|SATOSHIS?)$/, 'SATS');
+  // Amounts given in BCH or sats: invoices are priced in dollars, so they become USD at the live BCH price
+  const perUnit = cur === 'BCH' ? bchUsd : cur === 'SATS' && bchUsd ? bchUsd / 1e8 : null;
+  const bch = perUnit ? (cur === 'BCH' ? 1 : 1e-8) : 0;
+  let bchTotal = 0;
   const items = (Array.isArray(d?.items) ? d.items : [])
-    .map((it) => ({ name: String(it?.name || '').trim().slice(0, 120), cents: Math.round((num(it?.amount) ?? 0) * 100), qty: Math.max(1, Math.round(num(it?.qty) || 1)) }))
+    .map((it) => {
+      const amount = num(it?.amount) ?? 0, qty = Math.max(1, Math.round(num(it?.qty) || 1));
+      if (perUnit) bchTotal += amount * bch * qty;
+      return { name: String(it?.name || '').trim().slice(0, 120), cents: Math.round(amount * (perUnit || 1) * 100), qty };
+    })
     .filter((it) => it.cents > 0)
     .slice(0, 10)
     .map((it) => ({ ...it, name: it.name || 'Services' }));
   let due = /^\d{4}-\d{2}-\d{2}$/.test(d?.due_date || '') && d.due_date >= today ? d.due_date : null;
   const days = num(d?.due_days);
   if (!due && days && days > 0 && days <= 365) due = addDays(today, days);
-  const cur = String(d?.currency || '').toUpperCase();
   return {
     client_name: String(d?.client_name || '').replace(/[<>]/g, '').trim().slice(0, 80),
     client_email: cleanEmail(d?.client_email),
     items,
-    currency: CURRENCIES.includes(cur) ? cur : currency,
+    currency: perUnit ? 'USD' : CURRENCIES.includes(cur) ? cur : currency,
+    ...(perUnit && bchTotal > 0 ? { from_bch: Number(bchTotal.toFixed(8)) } : {}),
     due_date: due,
     note: d?.note ? String(d.note).replace(/[<>]/g, '').trim().slice(0, 400) : null,
   };

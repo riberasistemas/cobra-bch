@@ -19,7 +19,12 @@ export function createBot({ api, db, cfg, payments, intents, concordium = null, 
     ? api.call('editMessageText', { chat_id: chatId, message_id: messageId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...extra })
       .catch(() => reply(chatId, text, extra))
     : reply(chatId, text, extra));
-  const ctxOf = async (u, now) => ({ today: ymd(now), currency: u.currency, lang: u.lang, clients: await db.clientNames(u.id) });
+  // Live BCH price, only when the message talks about BCH or sats (amounts in BCH become dollars)
+  const bchUsd = async (text) => {
+    if (!/\b(bch|bitcoin ?cash|sats?|satoshis?)\b/i.test(String(text || ''))) return null;
+    try { return (await intents.tokens()).find((x) => x.assetId === PAYOUTS.bch.asset)?.price || null; } catch { return null; }
+  };
+  const ctxOf = async (u, now, text = '') => ({ today: ymd(now), currency: u.currency, lang: u.lang, clients: await db.clientNames(u.id), bchUsd: await bchUsd(text) });
   const kb = (rows) => ({ reply_markup: { inline_keyboard: rows } });
 
   // Buttons on the persistent keyboard, in both languages
@@ -205,7 +210,7 @@ export function createBot({ api, db, cfg, payments, intents, concordium = null, 
     } else if (kind === 'fix') {
       const dr = await db.getDraft(Number(ref), u.id);
       if (dr) {
-        const fixed = await fixer(ai, dr.data, text, await ctxOf(u, now));
+        const fixed = await fixer(ai, dr.data, text, await ctxOf(u, now, text));
         if (!fixed) return say(t.aiFail);
         await drop();
         return refreshDraft(chatId, u, dr.id, fixed);
@@ -217,7 +222,7 @@ export function createBot({ api, db, cfg, payments, intents, concordium = null, 
       return say(t.saved);
     }
 
-    const a = await nlu(ai, text, await ctxOf(u, now));
+    const a = await nlu(ai, text, await ctxOf(u, now, text));
     if (!a) return say(t.aiFail);
     // Answer in the language they just used, and keep it for alerts and buttons
     if (a.lang && a.lang !== u.lang) {
